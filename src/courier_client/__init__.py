@@ -1,7 +1,9 @@
-"""Courier Client Package.
-
-Provides a typed, session-backed Python interface to the FastShip REST API.
+"""Courier Client public package exports (M2).
 
 Author: Ashish Srivastava
 Date: 10/12/2026
 """
+
+from .client import FastShipClient
+
+__all__ = ["FastShipClient"]
