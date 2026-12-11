@@ -1,13 +1,13 @@
-"""Milestone M3: FastShip Client with Strict HTTP 201 Booking Check.
+"""Milestone M4: FastShip Client with Shipment Tracking.
 
 Problem:
-    Ensure ``create_shipment`` verifies not only 2xx success, but specifically
-    HTTP ``201 Created`` as required by the FastShip booking contract.
+    Fetch live tracking updates for an AWB via ``GET /shipments/{awb}`` and
+    translate HTTP 404 responses into a clean ``ShipmentNotFound`` exception.
 
 Approach:
-    1. Serialize ``ShipmentRequest`` and send ``POST /shipments`` with ``Idempotency-Key``.
-    2. Call ``response.raise_for_status()`` and explicitly check ``status_code == 201``.
-    3. Return the parsed ``Shipment`` object.
+    1. Request ``GET /shipments/{awb}`` using the shared session.
+    2. Convert HTTP 404 directly to ``ShipmentNotFound(awb)``.
+    3. Read the most recent checkpoint from ``events[-1]`` and build ``Tracking``.
 
 Author: Ashish Srivastava
 Date: 11/12/2026
@@ -20,7 +20,8 @@ from typing import Self
 
 import requests
 
-from .models import Shipment, ShipmentRequest
+from .errors import ShipmentNotFound
+from .models import Shipment, ShipmentRequest, Tracking
 
 
 class FastShipClient:
@@ -80,18 +81,7 @@ class FastShipClient:
         request: ShipmentRequest,
         idempotency_key: str,
     ) -> Shipment:
-        """Book a new shipment with FastShip and enforce HTTP 201 Created.
-
-        Args:
-            request: Booking payload containing order, consignee, and weight info.
-            idempotency_key: Unique client key preventing duplicate bookings.
-
-        Returns:
-            A ``Shipment`` instance containing the generated AWB, status, and ETA.
-
-        Raises:
-            requests.HTTPError: If the API fails or returns a status other than 201.
-        """
+        """Book a new shipment with FastShip and enforce HTTP 201 Created."""
         payload = asdict(request)
         payload["cod_amount"] = str(request.cod_amount)
 
@@ -101,8 +91,6 @@ class FastShipClient:
             headers={"Idempotency-Key": idempotency_key},
             timeout=self.timeout,
         )
-
-        # Reject 4xx/5xx responses and also guard against unexpected 2xx codes.
         response.raise_for_status()
         if response.status_code != 201:
             raise requests.HTTPError(
@@ -115,4 +103,38 @@ class FastShipClient:
             awb=body["awb"],
             status=body["status"],
             eta=date.fromisoformat(body["eta"]),
+        )
+
+    def track(self, awb: str) -> Tracking:
+        """Retrieve tracking status and latest checkpoint for a shipment.
+
+        Args:
+            awb: Air Waybill identifier of the shipment.
+
+        Returns:
+            A ``Tracking`` object with status and formatted latest event text.
+
+        Raises:
+            ShipmentNotFound: If the API responds with HTTP 404.
+        """
+        response = self.session.get(
+            f"{self.base_url}/shipments/{awb}",
+            timeout=self.timeout,
+        )
+
+        # Translate HTTP 404 into a domain-specific exception.
+        if response.status_code == 404:
+            raise ShipmentNotFound(awb)
+
+        response.raise_for_status()
+        body = response.json()
+
+        # Extract the latest scan event and build a readable summary.
+        latest_scan = body["events"][-1]
+        summary = f"{latest_scan['note']} at {latest_scan['location']}"
+
+        return Tracking(
+            awb=body["awb"],
+            status=body["status"],
+            last_event=summary,
         )

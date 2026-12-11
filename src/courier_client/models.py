@@ -1,12 +1,11 @@
-"""Milestone M3: Shipment Request and Response Data Models.
+"""Milestone M4: Shipment and Tracking Data Models.
 
 Problem:
-    Raw dictionaries make API payloads error-prone and difficult to type-check.
-    Typed dataclasses keep shipment booking requests and responses explicit.
+    Represent shipment booking payloads, booked shipment summaries, and live
+    tracking snapshots as clean typed dataclasses.
 
 Approach:
-    Define simple dataclasses for ``ShipmentRequest`` (booking input) and
-    ``Shipment`` (booked AWB, status, and parsed ETA date).
+    Add the ``Tracking`` dataclass alongside ``ShipmentRequest`` and ``Shipment``.
 
 Author: Ashish Srivastava
 Date: 11/12/2026
@@ -36,3 +35,12 @@ class Shipment:
     awb: str
     status: str
     eta: date
+
+
+@dataclass
+class Tracking:
+    """Current tracking status and latest checkpoint of a shipment."""
+
+    awb: str
+    status: str
+    last_event: str
