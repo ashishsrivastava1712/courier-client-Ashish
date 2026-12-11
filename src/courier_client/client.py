@@ -1,26 +1,28 @@
-"""Milestone M2: Authenticated FastShip Session Client.
+"""Milestone M3: FastShip Client with Shipment Booking.
 
 Problem:
-    Every call to the FastShip API needs a Bearer token, standard JSON headers,
-    a connect/read timeout, and TCP connection reuse instead of opening a brand
-    new socket per request.
+    Book a shipment via ``POST /shipments`` with JSON serialization for ``Decimal``
+    COD amounts and an ``Idempotency-Key`` header so retries never create duplicate
+    bookings.
 
 Approach:
-    1. Read the token from an explicit argument or the ``FASTSHIP_TOKEN`` env var.
-    2. Reject missing tokens early with ``ValueError`` (fail-fast).
-    3. Create one ``requests.Session`` pre-loaded with ``Authorization``, ``Accept``,
-       and ``User-Agent`` headers.
-    4. Support context-manager usage (``with FastShipClient(...) as client:``) so
-       the session always closes cleanly.
+    1. Convert ``ShipmentRequest`` to a dict via ``asdict()`` and stringify ``cod_amount``.
+    2. Send ``POST /shipments`` with ``Idempotency-Key`` header and configured timeout.
+    3. Verify HTTP success via ``raise_for_status()`` and parse the JSON response into
+       a typed ``Shipment`` object.
 
 Author: Ashish Srivastava
-Date: 10/12/2026
+Date: 11/12/2026
 """
 
 import os
+from dataclasses import asdict
+from datetime import date
 from typing import Self
 
 import requests
+
+from .models import Shipment, ShipmentRequest
 
 
 class FastShipClient:
@@ -36,27 +38,15 @@ class FastShipClient:
         token: str | None = None,
         timeout: tuple[float, float] = DEFAULT_TIMEOUT,
     ) -> None:
-        """Initialize client configuration and configure the shared HTTP session.
-
-        Args:
-            base_url: Root URL of the FastShip REST API.
-            token: Optional Bearer token (falls back to ``FASTSHIP_TOKEN`` env var).
-            timeout: ``(connect_timeout, read_timeout)`` tuple in seconds.
-
-        Raises:
-            ValueError: If no authentication token is provided or found in environment.
-        """
-        # Normalize base_url by trimming any trailing slash so endpoint joins stay clean.
+        """Initialize client configuration and configure the shared HTTP session."""
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-        # Keep the raw secret token private and fail immediately if missing.
         resolved_token = token or os.getenv("FASTSHIP_TOKEN")
         if not resolved_token:
             raise ValueError("FASTSHIP_TOKEN is required")
         self.__token = resolved_token
 
-        # Create a single persistent Session for connection pooling and default headers.
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -86,3 +76,38 @@ class FastShipClient:
     def __exit__(self, *args: object) -> None:
         """Ensure the HTTP session is closed when exiting a ``with`` block."""
         self.close()
+
+    def create_shipment(
+        self,
+        request: ShipmentRequest,
+        idempotency_key: str,
+    ) -> Shipment:
+        """Book a new shipment with FastShip using an idempotency key.
+
+        Args:
+            request: Booking payload containing order, consignee, and weight info.
+            idempotency_key: Unique client key preventing duplicate bookings.
+
+        Returns:
+            A ``Shipment`` instance containing the generated AWB, status, and ETA.
+        """
+        # Convert dataclass to dict and turn Decimal into string for valid JSON.
+        payload = asdict(request)
+        payload["cod_amount"] = str(request.cod_amount)
+
+        # Dispatch POST request with per-call Idempotency-Key header.
+        response = self.session.post(
+            f"{self.base_url}/shipments",
+            json=payload,
+            headers={"Idempotency-Key": idempotency_key},
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+
+        # Parse JSON body into the typed Shipment dataclass.
+        body = response.json()
+        return Shipment(
+            awb=body["awb"],
+            status=body["status"],
+            eta=date.fromisoformat(body["eta"]),
+        )
