@@ -1,15 +1,13 @@
-"""Milestone M3: FastShip Client with Shipment Booking.
+"""Milestone M3: FastShip Client with Strict HTTP 201 Booking Check.
 
 Problem:
-    Book a shipment via ``POST /shipments`` with JSON serialization for ``Decimal``
-    COD amounts and an ``Idempotency-Key`` header so retries never create duplicate
-    bookings.
+    Ensure ``create_shipment`` verifies not only 2xx success, but specifically
+    HTTP ``201 Created`` as required by the FastShip booking contract.
 
 Approach:
-    1. Convert ``ShipmentRequest`` to a dict via ``asdict()`` and stringify ``cod_amount``.
-    2. Send ``POST /shipments`` with ``Idempotency-Key`` header and configured timeout.
-    3. Verify HTTP success via ``raise_for_status()`` and parse the JSON response into
-       a typed ``Shipment`` object.
+    1. Serialize ``ShipmentRequest`` and send ``POST /shipments`` with ``Idempotency-Key``.
+    2. Call ``response.raise_for_status()`` and explicitly check ``status_code == 201``.
+    3. Return the parsed ``Shipment`` object.
 
 Author: Ashish Srivastava
 Date: 11/12/2026
@@ -82,7 +80,7 @@ class FastShipClient:
         request: ShipmentRequest,
         idempotency_key: str,
     ) -> Shipment:
-        """Book a new shipment with FastShip using an idempotency key.
+        """Book a new shipment with FastShip and enforce HTTP 201 Created.
 
         Args:
             request: Booking payload containing order, consignee, and weight info.
@@ -90,21 +88,28 @@ class FastShipClient:
 
         Returns:
             A ``Shipment`` instance containing the generated AWB, status, and ETA.
+
+        Raises:
+            requests.HTTPError: If the API fails or returns a status other than 201.
         """
-        # Convert dataclass to dict and turn Decimal into string for valid JSON.
         payload = asdict(request)
         payload["cod_amount"] = str(request.cod_amount)
 
-        # Dispatch POST request with per-call Idempotency-Key header.
         response = self.session.post(
             f"{self.base_url}/shipments",
             json=payload,
             headers={"Idempotency-Key": idempotency_key},
             timeout=self.timeout,
         )
-        response.raise_for_status()
 
-        # Parse JSON body into the typed Shipment dataclass.
+        # Reject 4xx/5xx responses and also guard against unexpected 2xx codes.
+        response.raise_for_status()
+        if response.status_code != 201:
+            raise requests.HTTPError(
+                f"Expected HTTP 201, received {response.status_code}",
+                response=response,
+            )
+
         body = response.json()
         return Shipment(
             awb=body["awb"],
