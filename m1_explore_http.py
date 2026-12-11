@@ -32,9 +32,7 @@ def explore_http_basics() -> None:
 
     # Step 3: Send a JSON body via POST and inspect the parsed response payload.
     post_resp = requests.post(
-        "https://httpbin.org/post",
-        json={"awb": "AWB1"},
-        timeout=5,
+        "https://httpbin.org/post", json={"awb": "AWB1"}, timeout=5
     )
     print(post_resp.json()["json"])
 
