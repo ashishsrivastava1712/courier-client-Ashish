@@ -1,14 +1,14 @@
-"""Milestone M4: Shipment and Tracking Data Models.
+"""Milestone M5: Shipment, Tracking, and Paginated List Models.
 
 Problem:
-    Represent shipment booking payloads, booked shipment summaries, and live
-    tracking snapshots as clean typed dataclasses.
+    Support paginated shipment queries by wrapping the list of ``Shipment``
+    records together with page metadata (``page``, ``page_size``, ``total``).
 
 Approach:
-    Add the ``Tracking`` dataclass alongside ``ShipmentRequest`` and ``Shipment``.
+    Add ``ShipmentList`` alongside ``ShipmentRequest``, ``Shipment``, and ``Tracking``.
 
 Author: Ashish Srivastava
-Date: 11/12/2026
+Date: 12/12/2026
 """
 
 from dataclasses import dataclass
@@ -44,3 +44,13 @@ class Tracking:
     awb: str
     status: str
     last_event: str
+
+
+@dataclass
+class ShipmentList:
+    """Paginated collection of shipments returned by ``GET /shipments``."""
+
+    shipments: list[Shipment]
+    page: int
+    page_size: int
+    total: int
