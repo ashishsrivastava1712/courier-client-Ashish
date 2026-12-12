@@ -1,18 +1,13 @@
-"""Milestone M6: FastShip Client with Centralized HTTP Error Mapping.
+"""Milestone M7: FastShip Client with Retries and Exponential Backoff.
 
 Problem:
-    Duplicating ``if response.status_code == ...`` checks across every client
-    method leads to inconsistent error handling and missed network exceptions.
+    Transient 429/5xx responses or brief socket drops should be retried
+    automatically for safe requests without duplicating non-idempotent bookings.
 
 Approach:
-    1. Route every HTTP call through a single private ``_request()`` helper that
-       catches ``requests.Timeout`` / ``ConnectionError`` / ``RequestException``
-       and chains them into ``UpstreamTimeout`` or ``UpstreamUnavailable``.
-    2. Delegate any response with ``status_code >= 400`` to ``_raise_api_error()``,
-       which safely parses JSON error bodies and maps status codes (400, 401/403,
-       404, 409, 422, 429, 5xx) to the exact ``CourierError`` subclass.
-    3. Keep ``create_shipment()``, ``track()``, and ``list_shipments()`` concise
-       by relying on ``_request()`` for transport and status validation.
+    Route ``_request()`` through ``request_with_retry()`` so GET calls and
+    idempotent POST bookings recover from temporary upstream faults while
+    preserving centralized M6 status-code exception mapping.
 
 Author: Ashish Srivastava
 Date: 12/12/2026
@@ -21,6 +16,7 @@ Date: 12/12/2026
 import os
 from dataclasses import asdict
 from datetime import date
+from types import TracebackType
 from typing import Any, Self
 
 import requests
@@ -39,6 +35,7 @@ from .errors import (
     ValidationFailed,
 )
 from .models import Shipment, ShipmentList, ShipmentRequest, Tracking
+from .retry import request_with_retry
 
 
 class FastShipClient:
@@ -89,7 +86,12 @@ class FastShipClient:
         """Enter context manager and return the active client instance."""
         return self
 
-    def __exit__(self, *args: object) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         """Ensure the HTTP session is closed when exiting a ``with`` block."""
         self.close()
 
@@ -103,27 +105,15 @@ class FastShipClient:
         json: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
     ) -> requests.Response:
-        """Execute an HTTP request and translate transport/HTTP errors centrally.
-
-        Args:
-            method: HTTP verb (``GET``, ``POST``, etc.).
-            endpoint: Relative API path starting with ``/``.
-            expected_status: Optional exact success HTTP status code to enforce.
-            params: Optional query string parameters.
-            json: Optional JSON-serializable body.
-            headers: Optional per-request HTTP headers.
-
-        Returns:
-            The successful ``requests.Response`` object.
-        """
-        # Step 1: Execute HTTP call and translate low-level network errors.
+        """Execute an HTTP request with M7 retries and M6 centralized error mapping."""
         try:
-            response = self.session.request(
+            response = request_with_retry(
+                self.session.request,
                 method=method,
+                headers=headers,
                 url=f"{self.base_url}{endpoint}",
                 params=params,
                 json=json,
-                headers=headers,
                 timeout=self.timeout,
             )
         except requests.Timeout as exc:
@@ -133,11 +123,9 @@ class FastShipClient:
         except requests.RequestException as exc:
             raise UpstreamUnavailable("FastShip API request failed") from exc
 
-        # Step 2: Convert any 4xx/5xx response into a domain exception.
         if response.status_code >= 400:
             self._raise_api_error(response, endpoint)
 
-        # Step 3: Enforce exact success code when the caller requires one (e.g. 201).
         if expected_status is not None and response.status_code != expected_status:
             raise CourierError(
                 f"Expected HTTP {expected_status}, received {response.status_code}",
@@ -148,7 +136,6 @@ class FastShipClient:
 
     def _raise_api_error(self, response: requests.Response, endpoint: str) -> None:
         """Parse an error response body and raise the matching CourierError subclass."""
-        # Safely parse JSON error payload; fall back cleanly on plain-text or HTML errors.
         try:
             raw_body = response.json()
         except ValueError:
@@ -167,7 +154,6 @@ class FastShipClient:
         status = response.status_code
         error: CourierError
 
-        # Map each HTTP status code to its corresponding domain exception.
         if status == 400:
             error = BadRequest(message, status, code)
         elif status in (401, 403):
@@ -205,12 +191,21 @@ class FastShipClient:
 
         raise error
 
+    def _parse_shipment(self, item: dict[str, Any]) -> Shipment:
+        """Convert a raw shipment JSON dictionary into a typed Shipment object."""
+        raw_eta = item.get("eta") or item["estimated_delivery"]
+        return Shipment(
+            awb=item["awb"],
+            status=item["status"],
+            eta=date.fromisoformat(raw_eta),
+        )
+
     def create_shipment(
         self,
         request: ShipmentRequest,
         idempotency_key: str,
     ) -> Shipment:
-        """Book a new shipment via ``POST /shipments`` expecting HTTP 201."""
+        """Book a new shipment via ``POST /shipments`` with idempotent retry support."""
         payload = asdict(request)
         payload["cod_amount"] = str(request.cod_amount)
 
@@ -221,19 +216,19 @@ class FastShipClient:
             json=payload,
             headers={"Idempotency-Key": idempotency_key},
         )
-        body = response.json()
-        return Shipment(
-            awb=body["awb"],
-            status=body["status"],
-            eta=date.fromisoformat(body["eta"]),
-        )
+        return self._parse_shipment(response.json())
 
     def track(self, awb: str) -> Tracking:
         """Fetch live tracking status via ``GET /shipments/{awb}``."""
         response = self._request("GET", f"/shipments/{awb}", expected_status=200)
         body = response.json()
-        latest_scan = body["events"][-1]
-        summary = f"{latest_scan['note']} at {latest_scan['location']}"
+
+        # Support either an events array or a pre-formatted last_event field.
+        if body.get("events"):
+            latest_scan = body["events"][-1]
+            summary = f"{latest_scan['note']} at {latest_scan['location']}"
+        else:
+            summary = str(body.get("last_event", ""))
 
         return Tracking(
             awb=body["awb"],
@@ -259,14 +254,8 @@ class FastShipClient:
             params=query,
         )
         body = response.json()
-        items = [
-            Shipment(
-                awb=row["awb"],
-                status=row["status"],
-                eta=date.fromisoformat(row["eta"]),
-            )
-            for row in body["shipments"]
-        ]
+        rows = body.get("shipments", body.get("items", []))
+        items = [self._parse_shipment(row) for row in rows]
 
         return ShipmentList(
             shipments=items,
