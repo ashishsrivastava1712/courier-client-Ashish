@@ -1,16 +1,17 @@
-"""Milestone M4: FastShip Client with Shipment Tracking.
+"""Milestone M5: FastShip Client with Paginated Shipment Listing.
 
 Problem:
-    Fetch live tracking updates for an AWB via ``GET /shipments/{awb}`` and
-    translate HTTP 404 responses into a clean ``ShipmentNotFound`` exception.
+    Allow callers to list shipments filtered by optional ``status`` and paginated
+    with ``page`` and ``page_size`` query parameters.
 
 Approach:
-    1. Request ``GET /shipments/{awb}`` using the shared session.
-    2. Convert HTTP 404 directly to ``ShipmentNotFound(awb)``.
-    3. Read the most recent checkpoint from ``events[-1]`` and build ``Tracking``.
+    1. Build a query-parameter dict containing ``page`` and ``page_size`` (plus
+       ``status`` only when supplied).
+    2. Send ``GET /shipments`` and convert each JSON item into a ``Shipment``.
+    3. Return a ``ShipmentList`` containing the parsed page and total count.
 
 Author: Ashish Srivastava
-Date: 11/12/2026
+Date: 12/12/2026
 """
 
 import os
@@ -21,7 +22,7 @@ from typing import Self
 import requests
 
 from .errors import ShipmentNotFound
-from .models import Shipment, ShipmentRequest, Tracking
+from .models import Shipment, ShipmentList, ShipmentRequest, Tracking
 
 
 class FastShipClient:
@@ -106,30 +107,16 @@ class FastShipClient:
         )
 
     def track(self, awb: str) -> Tracking:
-        """Retrieve tracking status and latest checkpoint for a shipment.
-
-        Args:
-            awb: Air Waybill identifier of the shipment.
-
-        Returns:
-            A ``Tracking`` object with status and formatted latest event text.
-
-        Raises:
-            ShipmentNotFound: If the API responds with HTTP 404.
-        """
+        """Retrieve tracking status and latest checkpoint for a shipment."""
         response = self.session.get(
             f"{self.base_url}/shipments/{awb}",
             timeout=self.timeout,
         )
-
-        # Translate HTTP 404 into a domain-specific exception.
         if response.status_code == 404:
             raise ShipmentNotFound(awb)
 
         response.raise_for_status()
         body = response.json()
-
-        # Extract the latest scan event and build a readable summary.
         latest_scan = body["events"][-1]
         summary = f"{latest_scan['note']} at {latest_scan['location']}"
 
@@ -137,4 +124,49 @@ class FastShipClient:
             awb=body["awb"],
             status=body["status"],
             last_event=summary,
+        )
+
+    def list_shipments(
+        self,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 10,
+    ) -> ShipmentList:
+        """Fetch a single page of shipments with optional status filtering.
+
+        Args:
+            status: Optional status filter such as ``IN_TRANSIT`` or ``DELIVERED``.
+            page: 1-based page index to fetch.
+            page_size: Maximum number of records returned per page.
+
+        Returns:
+            A ``ShipmentList`` containing the parsed shipments and pagination counts.
+        """
+        # Assemble query parameters; omit status when no filter is requested.
+        query: dict[str, str | int] = {"page": page, "page_size": page_size}
+        if status is not None:
+            query["status"] = status
+
+        response = self.session.get(
+            f"{self.base_url}/shipments",
+            params=query,
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+
+        body = response.json()
+        items = [
+            Shipment(
+                awb=row["awb"],
+                status=row["status"],
+                eta=date.fromisoformat(row["eta"]),
+            )
+            for row in body["shipments"]
+        ]
+
+        return ShipmentList(
+            shipments=items,
+            page=body["page"],
+            page_size=body["page_size"],
+            total=body["total"],
         )
