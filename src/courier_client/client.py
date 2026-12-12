@@ -1,19 +1,20 @@
-"""Milestone M7: FastShip Client with Retries and Exponential Backoff.
+"""Milestone M8: FastShip Client with Lazy Pagination Iterator.
 
 Problem:
-    Transient 429/5xx responses or brief socket drops should be retried
-    automatically for safe requests without duplicating non-idempotent bookings.
+    Loading thousands of shipments across many pages into one giant list wastes
+    memory and forces callers to wait for all pages even if they stop early.
 
 Approach:
-    Route ``_request()`` through ``request_with_retry()`` so GET calls and
-    idempotent POST bookings recover from temporary upstream faults while
-    preserving centralized M6 status-code exception mapping.
+    Implement ``iter_shipments()`` as a Python generator (``yield``) that fetches
+    one page at a time via ``GET /shipments`` and advances while ``next_page``
+    is not ``None``.
 
 Author: Ashish Srivastava
 Date: 12/12/2026
 """
 
 import os
+from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import date
 from types import TracebackType
@@ -223,7 +224,6 @@ class FastShipClient:
         response = self._request("GET", f"/shipments/{awb}", expected_status=200)
         body = response.json()
 
-        # Support either an events array or a pre-formatted last_event field.
         if body.get("events"):
             latest_scan = body["events"][-1]
             summary = f"{latest_scan['note']} at {latest_scan['location']}"
@@ -242,7 +242,7 @@ class FastShipClient:
         page: int = 1,
         page_size: int = 10,
     ) -> ShipmentList:
-        """Fetch a paginated shipment list via ``GET /shipments``."""
+        """Fetch a single page of shipments via ``GET /shipments``."""
         query: dict[str, str | int] = {"page": page, "page_size": page_size}
         if status is not None:
             query["status"] = status
@@ -263,3 +263,48 @@ class FastShipClient:
             page_size=body["page_size"],
             total=body["total"],
         )
+
+    def iter_shipments(
+        self,
+        status: str | None = None,
+        page_size: int = 100,
+    ) -> Iterator[Shipment]:
+        """Lazily yield Shipment objects one by one across all API pages.
+
+        Args:
+            status: Optional shipment status filter.
+            page_size: Number of shipments requested per page.
+
+        Yields:
+            Individual ``Shipment`` instances without loading every page in RAM.
+        """
+        current_page = 1
+
+        while True:
+            # Request only the current page on demand.
+            query: dict[str, str | int] = {
+                "page": current_page,
+                "page_size": page_size,
+            }
+            if status is not None:
+                query["status"] = status
+
+            response = self._request(
+                "GET",
+                "/shipments",
+                expected_status=200,
+                params=query,
+            )
+            body = response.json()
+
+            # Yield each shipment in the page before fetching the next page.
+            rows = body.get("items", body.get("shipments", []))
+            for row in rows:
+                yield self._parse_shipment(row)
+
+            # Stop iterating when the server signals no further pages exist.
+            next_page = body.get("next_page")
+            if next_page is None:
+                break
+
+            current_page = next_page
