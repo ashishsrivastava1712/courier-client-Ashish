@@ -1,19 +1,25 @@
-"""Milestone M8: FastShip Client with Lazy Pagination Iterator.
+"""Milestone M9: FastShip Client with Safe Request Logging and Cancellation.
 
 Problem:
-    Loading thousands of shipments across many pages into one giant list wastes
-    memory and forces callers to wait for all pages even if they stop early.
+    Production HTTP integrations need request correlation IDs (``X-Request-ID``),
+    latency metrics, and shipment cancellation while strictly avoiding logging
+    Bearer tokens, phone numbers, or raw request bodies.
 
 Approach:
-    Implement ``iter_shipments()`` as a Python generator (``yield``) that fetches
-    one page at a time via ``GET /shipments`` and advances while ``next_page``
-    is not ``None``.
+    1. Generate a per-request UUID and attach it via ``X-Request-ID``.
+    2. Measure total elapsed duration (including retries) with ``time.perf_counter()``
+       and emit a single sanitized INFO log line inside ``finally:``.
+    3. Add ``cancel_shipment(awb)`` sending ``DELETE /shipments/{awb}`` expecting
+       HTTP ``204 No Content``.
 
 Author: Ashish Srivastava
-Date: 12/12/2026
+Date: 13/12/2026
 """
 
+import logging
 import os
+import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import date
@@ -37,6 +43,8 @@ from .errors import (
 )
 from .models import Shipment, ShipmentList, ShipmentRequest, Tracking
 from .retry import request_with_retry
+
+logger = logging.getLogger(__name__)
 
 
 class FastShipClient:
@@ -106,23 +114,43 @@ class FastShipClient:
         json: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
     ) -> requests.Response:
-        """Execute an HTTP request with M7 retries and M6 centralized error mapping."""
+        """Execute an HTTP request with retries, correlation logging, and error mapping."""
+        request_id = str(uuid.uuid4())
+        request_headers: dict[str, str] = {"X-Request-ID": request_id}
+        if headers:
+            request_headers.update(headers)
+
+        started_at = time.perf_counter()
+        status_label: int | str = "ERROR"
+
         try:
             response = request_with_retry(
                 self.session.request,
                 method=method,
-                headers=headers,
+                headers=request_headers,
                 url=f"{self.base_url}{endpoint}",
                 params=params,
                 json=json,
                 timeout=self.timeout,
             )
+            status_label = response.status_code
         except requests.Timeout as exc:
             raise UpstreamTimeout("FastShip API request timed out") from exc
         except requests.ConnectionError as exc:
             raise UpstreamUnavailable("Unable to connect to FastShip API") from exc
         except requests.RequestException as exc:
             raise UpstreamUnavailable("FastShip API request failed") from exc
+        finally:
+            elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+            # Log only safe operational metadata — never tokens, PII, or request bodies.
+            logger.info(
+                "HTTP request method=%s path=%s status=%s duration_ms=%.2f request_id=%s",
+                method.upper(),
+                endpoint,
+                status_label,
+                elapsed_ms,
+                request_id,
+            )
 
         if response.status_code >= 400:
             self._raise_api_error(response, endpoint)
@@ -269,19 +297,10 @@ class FastShipClient:
         status: str | None = None,
         page_size: int = 100,
     ) -> Iterator[Shipment]:
-        """Lazily yield Shipment objects one by one across all API pages.
-
-        Args:
-            status: Optional shipment status filter.
-            page_size: Number of shipments requested per page.
-
-        Yields:
-            Individual ``Shipment`` instances without loading every page in RAM.
-        """
+        """Lazily yield Shipment objects one by one across all API pages."""
         current_page = 1
 
         while True:
-            # Request only the current page on demand.
             query: dict[str, str | int] = {
                 "page": current_page,
                 "page_size": page_size,
@@ -297,14 +316,20 @@ class FastShipClient:
             )
             body = response.json()
 
-            # Yield each shipment in the page before fetching the next page.
             rows = body.get("items", body.get("shipments", []))
             for row in rows:
                 yield self._parse_shipment(row)
 
-            # Stop iterating when the server signals no further pages exist.
             next_page = body.get("next_page")
             if next_page is None:
                 break
 
             current_page = next_page
+
+    def cancel_shipment(self, awb: str) -> None:
+        """Cancel an existing shipment via ``DELETE /shipments/{awb}`` (HTTP 204)."""
+        self._request(
+            "DELETE",
+            f"/shipments/{awb}",
+            expected_status=204,
+        )
